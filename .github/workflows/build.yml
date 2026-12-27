@@ -12,13 +12,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: cargo test --locked
   installer:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Check that the tag matches the version
         if: github.ref_type == 'tag'
         shell: pwsh
@@ -32,7 +32,7 @@ jobs:
       - name: Build an older version to update from
         shell: powershell
         run: |
-          (Get-Content Cargo.toml -Raw) -replace '(?m)^version = "[^"]+"', 'version = "0.1.0"' | Set-Content Cargo.toml -NoNewline
+          ([regex]'(?m)^version = "[^"]+"').Replace((Get-Content Cargo.toml -Raw), 'version = "0.1.0"', 1) | Set-Content Cargo.toml -NoNewline
           cargo build --release
           if ($LASTEXITCODE) { throw 'build failed' }
           installer\build.ps1 -Exe target\release\AuraLens.exe -Version 0.1.0 -Out target\old.msi
@@ -53,7 +53,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           name: AuraLens
