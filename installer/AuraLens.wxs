@@ -68,10 +68,9 @@
     <Property Id="PNGNEW"><RegistrySearch Id="PngNew" Root="HKCU" Key="$(Exts)\.png\UserChoiceLatest\ProgId" Name="ProgId" Type="raw" /></Property>
     <SetProperty Id="JPGID" Value="[JPGNEW]" After="AppSearch" Sequence="ui" Condition="JPGNEW" />
     <SetProperty Id="PNGID" Value="[PNGNEW]" After="AppSearch" Sequence="ui" Condition="PNGNEW" />
-    <?define Ours = "(JPGID ~= &quot;AuraLens.Image&quot; OR JPGID ~= &quot;Applications\AuraLens.exe&quot;) AND (PNGID ~= &quot;AuraLens.Image&quot; OR PNGID ~= &quot;Applications\AuraLens.exe&quot;)"?>
-    <SetProperty Action="SayAlready" Id="WIXUI_EXITDIALOGOPTIONALTEXT" Before="CostInitialize" Sequence="ui" Condition="$(Ours)"
+    <SetProperty Action="SayAlready" Id="WIXUI_EXITDIALOGOPTIONALTEXT" Before="CostInitialize" Sequence="ui" Condition='(JPGID ~= "AuraLens.Image" OR JPGID ~= "Applications\AuraLens.exe") AND (PNGID ~= "AuraLens.Image" OR PNGID ~= "Applications\AuraLens.exe")'
                  Value="AuraLens is your default image viewer, and stays it after this update." />
-    <SetProperty Action="OfferDefault" Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Before="CostInitialize" Sequence="ui" Condition="NOT ($(Ours))"
+    <SetProperty Action="OfferDefault" Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Before="CostInitialize" Sequence="ui" Condition='NOT ((JPGID ~= "AuraLens.Image" OR JPGID ~= "Applications\AuraLens.exe") AND (PNGID ~= "AuraLens.Image" OR PNGID ~= "Applications\AuraLens.exe"))'
                  Value="Make AuraLens the default app for opening images (Windows will ask you to confirm)" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
 
