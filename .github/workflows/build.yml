@@ -1,0 +1,63 @@
+# Every push is built and tested, including a real install, update and uninstall.
+# Pushing a tag such as v0.2.0 also publishes a release.
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: if ('v' + [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value -ne $env:GITHUB_REF_NAME) { throw 'Tag and Cargo.toml version differ' }
+      - name: Build AuraLens
+        shell: cmd
+        run: .\build.bat nopause
+      - name: Build the installer
+        shell: powershell
+        run: installer\build.ps1
+      - name: Build an older version to update from
+        shell: powershell
+        run: |
+          (Get-Content Cargo.toml -Raw) -replace '(?m)^version = "[^"]+"', 'version = "0.1.0"' | Set-Content Cargo.toml -NoNewline
+          cargo build --release
+          if ($LASTEXITCODE) { throw 'build failed' }
+          installer\build.ps1 -Exe target\release\AuraLens.exe -Version 0.1.0 -Out target\old.msi
+          git checkout Cargo.toml Cargo.lock
+      - name: Install, update, uninstall
+        shell: powershell
+        run: |
+          $msi = Get-Item dist\*.msi
+          installer\test.ps1 -Old target\old.msi -New $msi -NewVersion ($msi.BaseName -replace 'AuraLens-')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AuraLens
+          path: dist
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: AuraLens
+          path: dist
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "AuraLens ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -38,6 +38,7 @@ pub enum Msg {
     Full(Key, u32, Res<Image>),
     Preview(Key, u32, Image),
     Thumb(Key, Option<Pixels>),
+    Meta(Key, crate::meta::Meta),
     Listing(PathBuf, Vec<Item>),
     FolderChanged(PathBuf),
     Saved(Res<PathBuf>, &'static str),
@@ -47,6 +48,7 @@ pub enum Msg {
 struct Queue {
     full: Vec<Key>,
     preview: Option<Key>,
+    meta: Option<Key>,
     thumbs: Vec<Key>,
     busy: HashSet<Key>,
     thumbs_busy: HashSet<Key>,
@@ -148,6 +150,12 @@ impl Loader {
                 }
             }
         });
+        let m = s.clone();
+        std::thread::spawn(move || loop {
+            let k = m.job(|q| q.meta.take());
+            let r = guard(|| Ok(crate::meta::read(&k.path, &std::fs::read(&k.path).map_err(decode::es)?)));
+            m.send(Msg::Meta(k, r.unwrap_or_default()));
+        });
         for _ in 0..2 {
             let s = s.clone();
             std::thread::spawn(move || loop {
@@ -176,6 +184,10 @@ impl Loader {
         q.full = full;
         q.preview = preview;
         drop(q);
+        self.0.wake.notify_all();
+    }
+    pub fn want_meta(&self, k: Key) {
+        self.0.q.lock().unwrap().meta = Some(k);
         self.0.wake.notify_all();
     }
     pub fn want_thumbs(&self, keys: Vec<Key>) {

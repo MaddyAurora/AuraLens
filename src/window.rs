@@ -26,6 +26,15 @@ fn with<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
 }
 
+/// Used by the installer's last page.
+pub fn set_default() {
+    let t = match shell::make_default() {
+        Ok(false) => return,
+        Ok(true) => "In the Settings window that opens, choose AuraLens for .jpg, .png and the other image types you want.\n\nWindows only lets you make this choice yourself. Later updates of AuraLens keep it.".into(),
+        Err(e) => e,
+    };
+    unsafe { MessageBoxW(None, &HSTRING::from(t), w!("Make AuraLens the default viewer"), MB_ICONINFORMATION | MB_SETFOREGROUND) };
+}
 pub fn fatal(s: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(s), w!("AuraLens"), MB_ICONERROR) };
 }
@@ -251,14 +260,12 @@ fn exec(hwnd: HWND, c: Cmd) {
             (Cmd::OpenWith, Some(p)) => shell::open_with(hwnd, &p),
             (Cmd::Folder, Some(p)) => shell::show_in_folder(&p),
             (Cmd::Defaults, _) => {
-                let r = std::env::current_exe().map_err(|e| e.to_string()).and_then(|e| shell::register("Software", &e));
-                match r {
-                    Ok(()) => {
-                        with(|a| a.toast("Pick AuraLens in the Settings window"));
-                        shell::open_default_apps();
-                    }
-                    Err(e) => drop(with(|a| a.toast(e))),
-                }
+                let t = match shell::make_default() {
+                    Ok(true) => "Pick AuraLens for each image type in the Settings window".into(),
+                    Ok(false) => "AuraLens is already your default viewer".into(),
+                    Err(e) => e,
+                };
+                with(|a| a.toast(t));
             }
             (Cmd::Menu, p) => menu(hwnd, p.is_some()),
             _ => drop(with(|a| a.run(c))),
@@ -318,7 +325,10 @@ fn fullscreen(hwnd: HWND) {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, f);
             }
         }
-        with(|a| a.redraw());
+        with(|a| {
+            a.fullscreen_changed();
+            a.redraw()
+        });
     }
 }
 
@@ -423,6 +433,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|a| {
                     a.ui = (wp.0 & 0xffff) as f32 / 96.;
                     let _ = a.gfx.set_ui_scale(a.ui);
+                    a.rebuild_panel();
                 });
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 LRESULT(0)
@@ -487,6 +498,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     _ => drop(DestroyWindow(hwnd)),
                 }
+                LRESULT(0)
+            }
+            // the installer or Windows itself is closing us, and won't wait for WM_CLOSE
+            WM_ENDSESSION if wp.0 != 0 => {
+                with(|a| save_settings(a));
                 LRESULT(0)
             }
             WM_DESTROY => {

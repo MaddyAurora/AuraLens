@@ -34,7 +34,6 @@ pub struct Decoded {
     pub hist: Box<[[u32; 256]; 3]>,
     pub format: &'static str,
     pub animated: bool,
-    pub info: Vec<(&'static str, String)>,
 }
 
 /// Above this many pixels an image is reduced while decoding, to keep memory sane.
@@ -130,8 +129,18 @@ pub fn orientation(o: &Opened, format: &str) -> Orient {
     Orient::from_exif(v.unwrap_or(1))
 }
 
-fn photo_info(o: &Opened) -> Vec<(&'static str, String)> {
+/// Upright size, from the header only.
+pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let o = open(data).ok()?;
+    let (mut w, mut h) = (0, 0);
+    unsafe { o.frame.GetSize(&mut w, &mut h).ok()? };
+    Some(orientation(&o, sniff(data)).size(w, h))
+}
+
+/// The main camera settings, through Windows' codecs.
+pub fn photo_info(data: &[u8]) -> Vec<(&'static str, String)> {
     let mut out = vec![];
+    let Ok(o) = open(data) else { return out };
     let Ok(q) = (unsafe { o.frame.GetMetadataQueryReader() }) else { return out };
     let num = |n: &str| meta(&q, n).and_then(|s| s.replace(',', ".").parse::<f64>().ok()).filter(|v| *v > 0.);
     if let Some(d) = ["/app1/ifd/exif/{ushort=36867}", "/ifd/exif/{ushort=36867}", "/ifd/{ushort=34665}/{ushort=36867}"]
@@ -170,7 +179,7 @@ fn photo_info(o: &Opened) -> Vec<(&'static str, String)> {
 }
 
 /// The embedded profile, when it is something other than sRGB.
-fn foreign_profile(frame: &IWICBitmapFrameDecode) -> Option<(IWICColorContext, String)> {
+fn foreign_profile(frame: &IWICBitmapFrameDecode) -> Option<IWICColorContext> {
     unsafe {
         let f = wic();
         let mut n = 0;
@@ -187,10 +196,10 @@ fn foreign_profile(frame: &IWICBitmapFrameDecode) -> Option<(IWICColorContext, S
                 let mut b = vec![0u8; len as usize];
                 c.GetProfileBytes(&mut b, &mut len).ok()?;
                 let name = profile_name(&b).unwrap_or_else(|| "Embedded".into());
-                return (!name.contains("sRGB")).then_some((c, name));
+                return (!name.contains("sRGB")).then_some(c);
             }
             if c.GetExifColorSpace().ok()? == 2 {
-                return Some((c, "Adobe RGB".into()));
+                return Some(c);
             }
         }
         None
@@ -198,15 +207,23 @@ fn foreign_profile(frame: &IWICBitmapFrameDecode) -> Option<(IWICColorContext, S
 }
 
 fn profile_name(b: &[u8]) -> Option<String> {
+    profile_text(b, b"desc")
+}
+/// A text tag of an ICC profile, in any of the three forms profiles use.
+pub fn profile_text(b: &[u8], tag: &[u8; 4]) -> Option<String> {
     let u = |i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize);
     for i in 0..u(128)?.min(100) {
         let e = 132 + i * 12;
-        if b.get(e..e + 4)? == b"desc" {
+        if b.get(e..e + 4)? == tag {
             let o = u(e + 4)?;
             return match b.get(o..o + 4)? {
                 b"desc" => {
                     let n = u(o + 8)?.saturating_sub(1);
                     Some(String::from_utf8_lossy(b.get(o + 12..o + 12 + n)?).into())
+                }
+                b"text" => {
+                    let n = u(e + 8)?.checked_sub(8)?;
+                    Some(String::from_utf8_lossy(b.get(o + 8..o + 8 + n)?).into())
                 }
                 _ => {
                     let (n, at) = (u(o + 20)?, u(o + 24)?);
@@ -302,7 +319,7 @@ fn finish(p: Pixels, w: u32, h: u32, orient: Orient, format: &'static str) -> De
             hist[c][px[2 - c] as usize] += 1;
         }
     }
-    Decoded { w, h, orient, levels, alpha, hist, format, animated: false, info: vec![] }
+    Decoded { w, h, orient, levels, alpha, hist, format, animated: false }
 }
 
 pub fn full(path: &Path) -> Res<Decoded> {
@@ -339,13 +356,8 @@ pub fn full(path: &Path) -> Res<Decoded> {
     } else {
         o.frame.cast().map_err(es)?
     };
-    let p = read(&src, prof.as_ref().map(|p| &p.0))?;
-    let mut d = finish(p, w, h, orientation(&o, format), format);
-    d.info = photo_info(&o);
-    if let Some((_, name)) = prof {
-        d.info.push(("Profile", name));
-    }
-    Ok(d)
+    let p = read(&src, prof.as_ref())?;
+    Ok(finish(p, w, h, orientation(&o, format), format))
 }
 
 /// Something quick to show while `full` runs. None when it would not help.
@@ -366,7 +378,7 @@ pub fn preview(path: &Path) -> Option<Decoded> {
         // JPEG can be decoded directly at 1/2, 1/4 or 1/8 size
         let k = if w.max(h) > 5000 { 8 } else { 4 };
         let src = scaled(&o.frame, w.div_ceil(k), h.div_ceil(k)).ok()?;
-        let p = read(&src, foreign_profile(&o.frame).as_ref().map(|p| &p.0)).ok()?;
+        let p = read(&src, foreign_profile(&o.frame).as_ref()).ok()?;
         return Some(finish(p, w, h, orient, format));
     }
     let p = shell_thumb(path, 1024, true)?;

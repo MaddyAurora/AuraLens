@@ -62,7 +62,6 @@ pub struct Image {
     pub hist: Box<[[u32; 256]; 3]>,
     pub format: &'static str,
     pub animated: bool,
-    pub info: Vec<(&'static str, String)>,
     pub bytes: usize,
 }
 // SAFETY: only holds textures (free-threaded refcounts), handed over to the UI thread once.
@@ -120,7 +119,6 @@ impl Device {
             hist: d.hist,
             format: d.format,
             animated: d.animated,
-            info: d.info,
         })
     }
 }
@@ -346,6 +344,22 @@ impl Gfx {
             let _ = l.GetMetrics(&mut m);
             m.widthIncludingTrailingWhitespace
         }
+    }
+    /// Wrapped text of a fixed width, and its height.
+    pub fn block(&self, s: &str, font: Font, w: f32) -> Option<(IDWriteTextLayout, f32)> {
+        let t: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let l = self.dwrite.CreateTextLayout(&t, &self.fonts[font as usize], w.max(1.), 1e6).ok()?;
+            l.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).ok()?;
+            l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).ok()?;
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m).ok()?;
+            Some((l, m.height))
+        }
+    }
+    pub fn draw_block(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: D2D1_COLOR_F) {
+        unsafe { self.dc.DrawTextLayout(Vector2 { X: x, Y: y }, l, self.color(c), D2D1_DRAW_TEXT_OPTIONS_NONE) }
     }
     pub fn clip(&self, r: R) {
         unsafe { self.dc.PushAxisAlignedClip(&rect(r), D2D1_ANTIALIAS_MODE_ALIASED) }

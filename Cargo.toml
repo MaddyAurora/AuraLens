@@ -1,6 +1,6 @@
 [package]
 name = "auralens"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Fast native image viewer for Windows"
 
@@ -11,6 +11,11 @@ path = "src/main.rs"
 [dependencies]
 windows-numerics = "0.3"
 windows-core = "0.62"
+kamadak-exif = "0.6"
+roxmltree = "0.21"
+serde_json = { version = "1", features = ["preserve_order"] }
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }
+memchr = "2"
 image = { version = "0.25", default-features = false, features = ["gif", "webp", "png"] }
 
 [dependencies.windows]

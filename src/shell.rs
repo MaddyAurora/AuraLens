@@ -227,25 +227,75 @@ fn set_reg(key: &str, name: &str, val: &str) -> Res<()> {
     };
     r.ok().map_err(es)
 }
+const PROGID: &str = "AuraLens.Image";
+
+fn get_reg(key: &str, name: &str) -> Option<String> {
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+    let mut b = [0u16; 1024];
+    let mut n = size_of_val(&b) as u32;
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)).ok().ok()? };
+    Some(String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)]))
+}
+
 /// Lists AuraLens in "Open with" and Default apps for this user. `root` is "Software".
+/// installer/AuraLens.wxs writes the same keys, so there is only ever one AuraLens and
+/// an update keeps being the default viewer. Change both together.
 pub fn register(root: &str, exe: &Path) -> Res<()> {
     let exe = exe.to_string_lossy();
-    let id = format!(r"{root}\Classes\AuraLens.Image");
+    let open = format!("\"{exe}\" \"%1\"");
+    let id = format!(r"{root}\Classes\{PROGID}");
     set_reg(&id, "", "Image")?;
+    set_reg(&format!(r"{id}\Application"), "ApplicationName", "AuraLens")?;
     set_reg(&format!(r"{id}\DefaultIcon"), "", &format!("\"{exe}\",0"))?;
-    set_reg(&format!(r"{id}\shell\open\command"), "", &format!("\"{exe}\" \"%1\""))?;
+    set_reg(&format!(r"{id}\shell\open\command"), "", &open)?;
+    // the entry Windows makes when someone browses to the exe in "Open with"
+    let app = format!(r"{root}\Classes\Applications\AuraLens.exe");
+    set_reg(&app, "FriendlyAppName", "AuraLens")?;
+    set_reg(&format!(r"{app}\shell\open\command"), "", &open)?;
     let cap = format!(r"{root}\AuraLens\Capabilities");
     set_reg(&cap, "ApplicationName", "AuraLens")?;
     set_reg(&cap, "ApplicationDescription", "Fast image viewer")?;
     for t in TYPES.iter().chain(RAW) {
-        set_reg(&format!(r"{cap}\FileAssociations"), &format!(".{t}"), "AuraLens.Image")?;
-        set_reg(&format!(r"{root}\Classes\.{t}\OpenWithProgids"), "AuraLens.Image", "")?;
+        set_reg(&format!(r"{cap}\FileAssociations"), &format!(".{t}"), PROGID)?;
+        set_reg(&format!(r"{root}\Classes\.{t}\OpenWithProgids"), PROGID, "")?;
     }
     set_reg(&format!(r"{root}\RegisteredApplications"), "AuraLens", &cap)?;
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    refresh();
     Ok(())
 }
-pub fn open_default_apps() {
+pub fn refresh() {
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+/// The copy to register: an installed AuraLens goes before a portable one.
+fn preferred_exe() -> Res<PathBuf> {
+    let installed = get_reg(r"Software\AuraLens", "InstallDir").map(|d| Path::new(&d).join("AuraLens.exe")).filter(|p| p.is_file());
+    installed.map_or_else(|| std::env::current_exe().map_err(es), Ok)
+}
+/// Common types that open in something else right now.
+fn not_default() -> Vec<&'static str> {
+    let opens = |t: &str| unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r: IApplicationAssociationRegistration =
+            CoCreateInstance(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER).ok()?;
+        let p = r.QueryCurrentDefault(&HSTRING::from(format!(".{t}")), AT_FILEEXTENSION, AL_EFFECTIVE).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    };
+    let ours = |id: String| id.eq_ignore_ascii_case(PROGID) || id.eq_ignore_ascii_case(r"Applications\AuraLens.exe");
+    ["jpg", "jpeg", "png", "webp", "gif", "bmp"].into_iter().filter(|t| !opens(t).is_some_and(ours)).collect()
+}
+/// Registers, then opens Windows' own page for the choice; apps can't make it themselves.
+/// False when AuraLens is the default already, and nothing is left to choose.
+pub fn make_default() -> Res<bool> {
+    register("Software", &preferred_exe()?)?;
+    let ask = !not_default().is_empty();
+    if ask {
+        open_default_apps();
+    }
+    Ok(ask)
+}
+fn open_default_apps() {
     unsafe {
         ShellExecuteW(
             None,
@@ -273,6 +323,13 @@ mod tests {
             RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(root)).ok().unwrap();
         }
         assert_eq!(String::from_utf16_lossy(&b[..n as usize / 2 - 1]), "\"C:\\x y\\AuraLens.exe\" \"%1\"");
+    }
+    /// The installer has its own copy of the list of file types.
+    #[test]
+    fn installer_registers_the_same_types() {
+        let w = include_str!("../installer/AuraLens.wxs");
+        let list = w.split("define Types = \"").nth(1).unwrap().split('"').next().unwrap();
+        assert_eq!(list.split(';').collect::<Vec<_>>(), TYPES.iter().chain(RAW).copied().collect::<Vec<_>>());
     }
     #[test]
     fn natural_order_and_safe_rename() {

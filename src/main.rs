@@ -4,6 +4,7 @@ mod decode;
 mod geom;
 mod gfx;
 mod loader;
+mod meta;
 mod save;
 mod shell;
 mod window;
@@ -17,6 +18,10 @@ fn main() {
         if a == "--log" {
             // appends timings to a file, for measuring
             log = args.next().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        } else if a == "--set-default" {
+            return window::set_default();
+        } else if a == "--refresh" {
+            return shell::refresh(); // after the installer changed file associations
         } else {
             path = Some(std::path::PathBuf::from(a));
         }

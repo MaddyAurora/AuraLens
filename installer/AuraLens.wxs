@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Per-user installer. The registry keys are the ones src/shell.rs writes for the portable
+     exe, with fixed names and component GUIDs: an update replaces them in place, so Windows
+     keeps the user's default-app choice and never sees a second AuraLens. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <?define Types = "jpg;jpeg;jpe;jfif;png;apng;gif;webp;bmp;dib;tif;tiff;avif;heic;heif;hif;ico;jxr;wdp;dds;cr2;cr3;nef;arw;dng;orf;rw2;raf;pef;srw"?>
+  <?define App = "Software\AuraLens"?>
+  <?define Id = "Software\Classes\AuraLens.Image"?>
+  <?define ByExe = "Software\Classes\Applications\AuraLens.exe"?>
+  <?define Exts = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"?>
+
+  <Package Name="AuraLens" Manufacturer="MaddyAurora" Version="$(Version)" Scope="perUser" Language="1033"
+           UpgradeCode="6B0B1A53-6C0E-4F5C-9C47-0E2F6D0A7E11">
+    <SummaryInformation Description="AuraLens image viewer" />
+    <!-- the old version goes after the new one is in place, so no key is ever missing -->
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of AuraLens is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="AuraLens.ico" SourceFile="assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AuraLens.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/MaddyAurora/AuraLens" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLDIR" Name="AuraLens" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main">
+      <Component Directory="INSTALLDIR" Guid="0D5B4C66-3B0C-4B0B-8E0E-5C5B3E0F1A01">
+        <File Id="Exe" Source="$(Exe)" Name="AuraLens.exe" />
+        <RegistryValue Root="HKCU" Key="$(App)" Name="InstallDir" Value="[INSTALLDIR]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLDIR" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+      <Component Directory="ProgramMenuFolder" Guid="0D5B4C66-3B0C-4B0B-8E0E-5C5B3E0F1A02">
+        <Shortcut Id="StartMenu" Name="AuraLens" Target="[INSTALLDIR]AuraLens.exe" Icon="AuraLens.ico" />
+        <RegistryValue Root="HKCU" Key="$(App)" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Directory="INSTALLDIR" Guid="0D5B4C66-3B0C-4B0B-8E0E-5C5B3E0F1A03">
+        <RegistryValue Root="HKCU" Key="$(App)\Capabilities" Name="ApplicationName" Value="AuraLens" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="$(App)\Capabilities" Name="ApplicationDescription" Value="Fast image viewer" />
+        <RegistryValue Root="HKCU" Key="Software\RegisteredApplications" Name="AuraLens" Value="$(App)\Capabilities" />
+        <RegistryValue Root="HKCU" Key="$(Id)" Value="Image" />
+        <RegistryValue Root="HKCU" Key="$(Id)\Application" Name="ApplicationName" Value="AuraLens" />
+        <RegistryValue Root="HKCU" Key="$(Id)\DefaultIcon" Value="&quot;[INSTALLDIR]AuraLens.exe&quot;,0" />
+        <RegistryValue Root="HKCU" Key="$(Id)\shell\open\command" Value="&quot;[INSTALLDIR]AuraLens.exe&quot; &quot;%1&quot;" />
+        <RegistryValue Root="HKCU" Key="$(ByExe)" Name="FriendlyAppName" Value="AuraLens" />
+        <RegistryValue Root="HKCU" Key="$(ByExe)\shell\open\command" Value="&quot;[INSTALLDIR]AuraLens.exe&quot; &quot;%1&quot;" />
+        <?foreach Ext in $(Types)?>
+        <RegistryValue Root="HKCU" Key="$(App)\Capabilities\FileAssociations" Name=".$(Ext)" Value="AuraLens.Image" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.$(Ext)\OpenWithProgids" Name="AuraLens.Image" Value="" />
+        <?endforeach?>
+      </Component>
+    </Feature>
+
+    <CustomAction Id="Refresh" Directory="INSTALLDIR" ExeCommand="&quot;[INSTALLDIR]AuraLens.exe&quot; --refresh" Return="ignore" />
+    <CustomAction Id="MakeDefault" Directory="INSTALLDIR" ExeCommand="&quot;[INSTALLDIR]AuraLens.exe&quot; --set-default" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="Refresh" After="InstallFinalize" Condition="NOT REMOVE" />
+    </InstallExecuteSequence>
+
+    <!-- what opens .jpg and .png now; newer Windows 11 builds keep it in UserChoiceLatest -->
+    <Property Id="JPGID"><RegistrySearch Id="Jpg" Root="HKCU" Key="$(Exts)\.jpg\UserChoice" Name="ProgId" Type="raw" /></Property>
+    <Property Id="JPGNEW"><RegistrySearch Id="JpgNew" Root="HKCU" Key="$(Exts)\.jpg\UserChoiceLatest\ProgId" Name="ProgId" Type="raw" /></Property>
+    <Property Id="PNGID"><RegistrySearch Id="Png" Root="HKCU" Key="$(Exts)\.png\UserChoice" Name="ProgId" Type="raw" /></Property>
+    <Property Id="PNGNEW"><RegistrySearch Id="PngNew" Root="HKCU" Key="$(Exts)\.png\UserChoiceLatest\ProgId" Name="ProgId" Type="raw" /></Property>
+    <SetProperty Id="JPGID" Value="[JPGNEW]" After="AppSearch" Sequence="ui" Condition="JPGNEW" />
+    <SetProperty Id="PNGID" Value="[PNGNEW]" After="AppSearch" Sequence="ui" Condition="PNGNEW" />
+    <?define Ours = "(JPGID ~= &quot;AuraLens.Image&quot; OR JPGID ~= &quot;Applications\AuraLens.exe&quot;) AND (PNGID ~= &quot;AuraLens.Image&quot; OR PNGID ~= &quot;Applications\AuraLens.exe&quot;)"?>
+    <SetProperty Action="SayAlready" Id="WIXUI_EXITDIALOGOPTIONALTEXT" Before="CostInitialize" Sequence="ui" Condition="$(Ours)"
+                 Value="AuraLens is your default image viewer, and stays it after this update." />
+    <SetProperty Action="OfferDefault" Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Before="CostInitialize" Sequence="ui" Condition="NOT ($(Ours))"
+                 Value="Make AuraLens the default app for opening images (Windows will ask you to confirm)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <UI Id="AuraLensUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="Minimal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="MakeDefault" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Package>
+</Wix>

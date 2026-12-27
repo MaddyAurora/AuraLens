@@ -4,6 +4,7 @@ use crate::decode::Pixels;
 use crate::geom::{Orient, View, R};
 use crate::gfx::*;
 use crate::loader::*;
+use crate::meta::Meta;
 use crate::{save, shell};
 use std::collections::HashMap;
 use std::io::Write;
@@ -13,6 +14,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -106,6 +108,7 @@ impl Edit {
 #[derive(Clone, Copy)]
 enum Drag {
     Pan(f32, f32),
+    Scroll(f32, f32),
     Crop(u8, f32, f32, R),
 }
 const L: u8 = 1;
@@ -113,6 +116,24 @@ const T: u8 = 2;
 const RT: u8 = 4;
 const B: u8 = 8;
 const MOVE: u8 = 16;
+
+/// One entry of the info panel, laid out for the current width.
+enum Row {
+    Head(String, bool),
+    Item { sec: usize, row: usize, label: Option<IDWriteTextLayout>, value: Option<IDWriteTextLayout> },
+    Hist,
+}
+/// The info panel's content. Rebuilt when the image, width or folding changes.
+#[derive(Default)]
+struct Panel {
+    meta: Option<(Key, Meta)>,
+    asked: Option<Key>,
+    rows: Vec<(f32, f32, Row)>, // top, height
+    height: f32,
+    built: Option<(Key, u32, bool)>,
+    scroll: f32,
+    folded: HashMap<String, bool>,
+}
 
 struct Layout {
     all: R,
@@ -155,6 +176,8 @@ pub struct App {
     crop: Option<CropState>,
     edit: Option<Edit>,
     help: bool,
+    panel: Panel,
+    bars: (bool, bool),
     pub show_info: bool,
     pub show_strip: bool,
     slideshow: bool,
@@ -168,14 +191,14 @@ pub struct App {
     logged: (bool, bool),
 }
 
-fn size_text(n: u64) -> String {
+pub fn size_text(n: u64) -> String {
     match n {
         0..=1023 => format!("{n} B"),
         1024..=1048575 => format!("{:.0} KB", n as f64 / 1024.),
         _ => format!("{:.1} MB", n as f64 / 1048576.),
     }
 }
-fn date_text(ms: u64) -> String {
+pub fn date_text(ms: u64) -> String {
     use windows::Win32::System::Time::*;
     let t = (ms + 11_644_473_600_000) * 10_000;
     let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
@@ -220,6 +243,8 @@ impl App {
             crop: None,
             edit: None,
             help: false,
+            panel: Panel::default(),
+            bars: (false, false),
             show_info: false,
             show_strip: true,
             slideshow: false,
@@ -408,6 +433,16 @@ impl App {
                     self.thumbs.insert(k, b);
                     self.redraw();
                 }
+                Msg::Meta(k, m) => {
+                    if cur.as_ref() == Some(&k) {
+                        if self.panel.meta.as_ref().is_none_or(|p| p.0.path != k.path) {
+                            self.panel.scroll = 0.;
+                        }
+                        self.panel.meta = Some((k, m));
+                        self.panel.built = None;
+                        self.redraw();
+                    }
+                }
                 Msg::Listing(d, items) if d == self.dir => self.listed(items),
                 Msg::FolderChanged(d) if d == self.dir => self.loader.list(d, false),
                 Msg::Listing(..) | Msg::FolderChanged(..) => {}
@@ -514,14 +549,31 @@ impl App {
         }
         (r.right as u32, r.bottom as u32)
     }
-    fn bars_visible(&self) -> bool {
-        self.fullscreen.is_none()
-            || self.crop.is_some()
-            || self.edit.is_some()
-            || (self.last_move.elapsed() < Duration::from_millis(1800) && self.mouse_in)
+    /// Whether the top and bottom bars show. In full screen each one only does while
+    /// the mouse is at its edge.
+    fn bars(&self) -> (bool, bool) {
+        if self.fullscreen.is_none() || self.crop.is_some() {
+            return (true, true);
+        }
+        (self.bars.0 || self.edit.is_some(), self.bars.1)
+    }
+    pub fn rebuild_panel(&mut self) {
+        self.panel.built = None;
+    }
+    pub fn fullscreen_changed(&mut self) {
+        self.last_move = Instant::now();
+        self.update_bars();
+        self.timer(T_IDLE, 200);
+    }
+    fn update_bars(&mut self) {
+        let (l, y) = (self.layout(), self.mouse.1);
+        let inside = self.mouse_in && self.drag.is_none();
+        // once open, the bottom bar includes the filmstrip above it
+        let from = if self.bars.1 { l.strip.t } else { l.bottom.t };
+        self.bars = (inside && y < l.top.b, inside && y >= from);
     }
     pub fn info_width(ui: f32, w: f32) -> f32 {
-        (290. * ui).min(w * 0.6)
+        (350. * ui).min(w * 0.6)
     }
     pub fn chrome(ui: f32) -> (f32, f32, f32) {
         (40. * ui, 48. * ui, 76. * ui)
@@ -539,22 +591,26 @@ impl App {
             top: R::new(0., 0., w, top),
             bottom: R::new(0., h - bot, w, h),
             strip: R::new(0., h - bot - strip, w - info, h - bot),
-            info: R::new(w - info, top, w, h - bot),
+            info: if full { R::new(w - info, 0., w, h) } else { R::new(w - info, top, w, h - bot) },
             area: R::new(area.l, area.t, area.r.max(area.l + 1.), area.b.max(area.t + 1.)),
         }
     }
     fn buttons(&self, l: &Layout) -> Vec<Btn> {
         let s = self.ui;
         let mut v = vec![];
-        if !self.bars_visible() {
-            return v;
-        }
+        let (top, bottom) = self.bars();
         let has = !self.files.is_empty();
         let mut x = l.top.r;
         let max = if unsafe { IsZoomed(self.hwnd).as_bool() } { '\u{E923}' } else { '\u{E922}' };
         for (cmd, icon) in [(Cmd::Close, '\u{E8BB}'), (Cmd::Maximize, max), (Cmd::Minimize, '\u{E921}')] {
+            if !top {
+                break;
+            }
             v.push(Btn { r: R::new(x - 46. * s, 0., x, l.top.b), cmd, icon, on: false, enabled: true });
             x -= 46. * s;
+        }
+        if !bottom {
+            return v;
         }
         let bw = 40. * s;
         let row = |x: f32| R::new(x, l.bottom.t + 6. * s, x + bw, l.bottom.b - 6. * s);
@@ -617,7 +673,7 @@ impl App {
     }
     fn strip_hit(&self, x: f32, y: f32) -> Option<usize> {
         let l = self.layout();
-        if !self.bars_visible() || !l.strip.has(x, y) {
+        if !self.bars().1 || !l.strip.has(x, y) {
             return None;
         }
         let i = ((x - l.strip.center().0) / (68. * self.ui) + self.strip_pos).round();
@@ -648,6 +704,7 @@ impl App {
         if self.fullscreen.is_some() {
             self.timer(T_IDLE, 200);
         }
+        self.update_bars();
         self.cursor_hidden = false;
         self.set_cursor();
         match self.drag {
@@ -659,6 +716,10 @@ impl App {
                 }
                 self.drag = Some(Drag::Pan(x, y));
             }
+            Some(Drag::Scroll(sy, s0)) => {
+                let v = self.panel_view(&self.layout());
+                self.scroll_to(s0 + (y - sy) * self.panel.height / v.h().max(1.));
+            }
             Some(Drag::Crop(m, sx, sy, r0)) => self.crop_drag(m, x - sx, y - sy, r0),
             None => {}
         }
@@ -667,6 +728,7 @@ impl App {
     pub fn mouse_leave(&mut self) {
         self.mouse_in = false;
         self.mouse = (-1., -1.);
+        self.update_bars();
         self.redraw();
     }
     pub fn set_cursor(&self) {
@@ -707,6 +769,10 @@ impl App {
             self.go(i);
             return None;
         }
+        if l.info.has(x, y) {
+            self.panel_click(&l, x, y);
+            return None;
+        }
         if self.crop.is_some() {
             if let (Some(m), Some(c)) = (self.crop_hit(x, y), &self.crop) {
                 self.drag = Some(Drag::Crop(m, x, y, c.r));
@@ -740,23 +806,16 @@ impl App {
         if self.buttons(&l).iter().any(|b| b.r.has(x, y)) || self.strip_hit(x, y).is_some() || self.crop.is_some() {
             return self.mouse_down(x, y);
         }
-        if let (true, Some((w, h))) = (self.area.has(x, y), self.dims()) {
-            if self.view.fit && View::fit_scale(self.area, w, h) < 1. {
-                self.view.fit = false;
-                self.view.zoom_to(1., x, y);
-            } else if self.view.fit {
-                self.view.fit = false;
-                self.view.zoom_to(2., x, y);
-            } else {
-                self.view.set_fit(self.area, w, h, true);
-            }
-            self.redraw();
+        if !self.area.has(x, y) {
+            return self.mouse_down(x, y);
         }
-        None
+        Some(Cmd::Fullscreen)
     }
     pub fn wheel(&mut self, delta: f32, x: f32, y: f32) {
         let l = self.layout();
-        if self.bars_visible() && (l.strip.has(x, y) || l.bottom.has(x, y)) {
+        if l.info.has(x, y) && !(self.bars().1 && l.bottom.has(x, y)) {
+            self.scroll_to(self.panel.scroll - delta * 90. * self.ui);
+        } else if self.bars().1 && (l.strip.has(x, y) || l.bottom.has(x, y)) {
             self.go(self.idx.saturating_add_signed(if delta > 0. { -1 } else { 1 }));
         } else if self.crop.is_none() {
             self.zoom(1.25f32.powf(delta), x, y);
@@ -1041,7 +1100,8 @@ impl App {
                 if self.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_millis(2200)) {
                     self.toast = None;
                 }
-                let idle = self.fullscreen.is_some() && !self.bars_visible() && self.drag.is_none();
+                let still = self.last_move.elapsed() > Duration::from_millis(1800);
+                let idle = self.fullscreen.is_some() && still && self.bars() == (false, false) && self.drag.is_none();
                 if idle && !self.cursor_hidden && self.mouse_in {
                     self.cursor_hidden = true;
                     self.set_cursor();
@@ -1157,6 +1217,7 @@ impl App {
             self.area = l.area;
         }
         let picked = if self.show_info { self.picked() } else { None };
+        self.build_panel(&l, im.is_some());
 
         self.gfx.begin(size, if self.fullscreen.is_some() { 0 } else { BG })?;
         let g = &self.gfx;
@@ -1180,24 +1241,25 @@ impl App {
         }
         self.draw_crop(&l);
 
-        let visible = self.bars_visible();
+        let (top, bottom) = self.bars();
+        self.draw_info(&l, im.as_deref(), picked);
+        let g = &self.gfx;
         let barc = if self.fullscreen.is_some() { rgba(BAR, 0.88) } else { rgb(BAR) };
-        if visible {
+        if top {
             g.fill(l.top, barc);
-            g.fill(l.bottom, barc);
             self.draw_title(&l);
         }
+        if bottom {
+            g.fill(l.bottom, barc);
+        }
         let mut thumbs = None;
-        if visible && l.strip.h() > 0. {
+        if bottom && l.strip.h() > 0. {
             g.fill(l.strip, barc);
             let goal = self.idx as f32;
             let d = goal - self.strip_pos;
             self.strip_pos = if d.abs() < 0.01 || d.abs() > 30. { goal } else { self.strip_pos + d * (1. - (-dt * 16.).exp()) };
             again |= self.strip_pos != goal;
             thumbs = Some(self.draw_strip(&l));
-        }
-        if self.show_info && self.crop.is_none() {
-            self.draw_info(&l, im.as_deref(), picked);
         }
         self.draw_buttons(&l);
         self.draw_overlays(&l);
@@ -1328,58 +1390,180 @@ impl App {
             g.text(&t, Font::Small, b, Align::Center, rgb(FG));
         }
     }
-    fn draw_info(&self, l: &Layout, im: Option<&Image>, picked: Option<(u32, u32, [u8; 4])>) {
+    // ---- info panel --------------------------------------------------------
+
+    /// The scrolling part, between the header and the colour readout.
+    fn panel_view(&self, l: &Layout) -> R {
+        let s = self.ui;
+        R::new(l.info.l, l.info.t + 38. * s, l.info.r, (l.info.b - 46. * s).max(l.info.t + 38. * s))
+    }
+    fn scroll_to(&mut self, y: f32) {
+        let v = self.panel_view(&self.layout());
+        self.panel.scroll = y.min(self.panel.height - v.h()).max(0.);
+        self.redraw();
+    }
+    fn build_panel(&mut self, l: &Layout, has_image: bool) {
+        let Some(key) = self.item().map(|i| i.key.clone()).filter(|_| l.info.w() > 0.) else { return };
+        if self.panel.asked.as_ref() != Some(&key) {
+            self.panel.asked = Some(key.clone());
+            self.loader.want_meta(key.clone());
+        }
+        let Some((mk, m)) = &self.panel.meta else { return };
+        let id = (mk.clone(), l.info.w() as u32, has_image);
+        if *mk != key || self.panel.built.as_ref() == Some(&id) {
+            return;
+        }
         let (g, s) = (&self.gfx, self.ui);
+        let (lw, vw) = (92. * s, l.info.w() - 132. * s);
+        let mut rows = vec![];
+        let mut y = 0.;
+        for (sec, x) in m.ai.iter().chain([&m.file]).chain(&m.rest).enumerate() {
+            let closed = *self.panel.folded.get(&x.title).unwrap_or(&x.closed);
+            rows.push((y, 30. * s, Row::Head(x.title.clone(), closed)));
+            y += 32. * s;
+            if closed {
+                continue;
+            }
+            for (row, (k, v)) in x.rows.iter().enumerate() {
+                // very long values (workflows) are shown in part; a click copies all of it
+                let n = v.chars().count();
+                let limit = if x.closed { 600 } else { 6000 };
+                let shown = if n > limit {
+                    format!("{}\u{2026}\n({n} characters, click copies all)", v.chars().take(limit).collect::<String>())
+                } else {
+                    v.clone()
+                };
+                let (a, b) = (g.block(k, Font::Small, lw), g.block(&shown, Font::Small, vw));
+                let h = a.as_ref().map_or(0., |a| a.1).max(b.as_ref().map_or(0., |b| b.1)) + 7. * s;
+                rows.push((y, h, Row::Item { sec, row, label: a.map(|a| a.0), value: b.map(|b| b.0) }));
+                y += h;
+            }
+            y += 8. * s;
+            if std::ptr::eq(x, &m.file) && has_image {
+                rows.push((y, 100. * s, Row::Hist));
+                y += 112. * s;
+            }
+        }
+        self.panel.rows = rows;
+        self.panel.height = y;
+        self.panel.built = Some(id);
+        let v = self.panel_view(l);
+        self.panel.scroll = self.panel.scroll.min(y - v.h()).max(0.);
+    }
+    fn copy_all(l: &Layout, s: f32) -> R {
+        R::new(l.info.r - 88. * s, l.info.t + 7. * s, l.info.r - 14. * s, l.info.t + 31. * s)
+    }
+    fn panel_click(&mut self, l: &Layout, x: f32, y: f32) {
+        let v = self.panel_view(l);
+        let Some((_, m)) = &self.panel.meta else { return };
+        let mut copy = None;
+        if Self::copy_all(l, self.ui).has(x, y) {
+            copy = Some(("all".to_string(), m.text()));
+        } else if v.has(x, y) {
+            if x > v.r - 14. * self.ui && self.panel.height > v.h() {
+                self.drag = Some(Drag::Scroll(y, self.panel.scroll));
+                unsafe { SetCapture(self.hwnd) };
+                return;
+            }
+            let at = y - v.t + self.panel.scroll;
+            match self.panel.rows.iter().find(|r| at >= r.0 && at < r.0 + r.1).map(|r| &r.2) {
+                Some(Row::Head(t, closed)) => {
+                    self.panel.folded.insert(t.clone(), !closed);
+                    self.panel.built = None;
+                }
+                Some(Row::Item { sec, row, .. }) => {
+                    copy = m.ai.iter().chain([&m.file]).chain(&m.rest).nth(*sec).and_then(|s| s.rows.get(*row)).cloned();
+                }
+                _ => {}
+            }
+        }
+        if let Some((k, t)) = copy {
+            let r = shell::copy_text(self.hwnd, &t.replace("\r\n", "\n").replace('\n', "\r\n"));
+            self.toast(r.map_or_else(|e| e, |_| format!("Copied {k}")));
+        }
+        self.redraw();
+    }
+    fn draw_info(&self, l: &Layout, im: Option<&Image>, picked: Option<(u32, u32, [u8; 4])>) {
+        if l.info.w() <= 0. {
+            return;
+        }
+        let (g, s, (mx, my)) = (&self.gfx, self.ui, self.mouse);
         g.fill(l.info, rgb(0x18181b));
         let Some(item) = self.item() else { return };
-        g.clip(l.info);
         let (x0, x1) = (l.info.l + 16. * s, l.info.r - 16. * s);
-        let mut y = l.info.t + 14. * s;
-        let mut rows = vec![
-            ("Name", item.name()),
-            ("Folder", self.dir.to_string_lossy().into_owned()),
-            ("Size", size_text(item.size)),
-            ("Modified", date_text(item.key.mtime)),
-        ];
-        if let (Some(im), Some((w, h))) = (im, self.dims()) {
-            rows.push(("Pixels", format!("{w} \u{00D7} {h}   ({:.1} MP)", w * h / 1e6)));
-            rows.push(("Format", im.format.into()));
-            rows.extend(im.info.iter().cloned());
-        }
-        for (k, v) in &rows {
-            g.text(k, Font::Small, R::new(x0, y, x0 + 64. * s, y + 22. * s), Align::Left, rgb(DIM));
-            g.text(v, Font::Small, R::new(x0 + 68. * s, y, x1, y + 22. * s), Align::Left, rgb(FG));
-            y += 24. * s;
-        }
-        y += 12. * s;
-        if let Some(im) = im {
-            let b = R::new(x0, y, x1, y + 100. * s);
-            g.round(b, 4. * s, rgb(0x0e0e10));
-            // ignore the end bins for scale, or clipped photos flatten everything else
-            let top = im.hist.iter().flat_map(|c| &c[2..254]).max().copied().unwrap_or(1).max(1) as f32;
-            let w = b.w() / 256.;
-            for (c, col) in im.hist.iter().zip([0xff5a5a, 0x4fd07a, 0x5a8cff]) {
-                for (i, n) in c.iter().enumerate() {
-                    let h = (*n as f32 / top).min(1.).sqrt() * (b.h() - 4. * s);
-                    let x = b.l + i as f32 * w;
-                    g.fill(R::new(x, b.b - h, x + w, b.b), rgba(col, 0.42));
+        g.text("Info", Font::Text, R::new(x0, l.info.t, x1, l.info.t + 38. * s), Align::Left, rgb(FG));
+        let v = self.panel_view(l);
+        if self.panel.meta.as_ref().is_some_and(|m| m.0 == item.key) {
+            let b = Self::copy_all(l, s);
+            g.round(b, 5. * s, rgba(0xffffff, if b.has(mx, my) { 0.16 } else { 0.07 }));
+            g.text("Copy all", Font::Small, b, Align::Center, rgb(FG));
+            g.clip(v);
+            for (top, h, row) in &self.panel.rows {
+                let y = v.t + top - self.panel.scroll;
+                if y > v.b || y + h < v.t {
+                    continue;
+                }
+                let r = R::new(l.info.l + 8. * s, y, l.info.r - 14. * s, y + h);
+                let hot = r.has(mx, my) && v.has(mx, my) && self.drag.is_none();
+                match row {
+                    Row::Head(t, closed) => {
+                        g.round(r, 4. * s, rgba(0xffffff, if hot { 0.1 } else { 0.045 }));
+                        g.text(t, Font::Text, R { l: x0, ..r }, Align::Left, rgb(0xb5a8ff));
+                        let c = R::new(r.r - 26. * s, r.t, r.r, r.b);
+                        g.text(if *closed { "\u{E76C}" } else { "\u{E70D}" }, Font::IconSmall, c, Align::Center, rgb(DIM));
+                    }
+                    Row::Item { label, value, .. } => {
+                        if hot {
+                            g.round(r, 4. * s, rgba(0xffffff, 0.06));
+                        }
+                        if let Some(t) = label {
+                            g.draw_block(t, x0, y + 3. * s, rgb(DIM));
+                        }
+                        if let Some(t) = value {
+                            g.draw_block(t, x0 + 98. * s, y + 3. * s, rgb(FG));
+                        }
+                    }
+                    Row::Hist => {
+                        if let Some(im) = im {
+                            self.draw_hist(im, R::new(x0, y, x1 - 4. * s, y + h));
+                        }
+                    }
                 }
             }
-            y = b.b + 16. * s;
+            g.unclip();
+            if self.panel.height > v.h() {
+                let k = v.h() / self.panel.height;
+                let (t, h) = (v.t + self.panel.scroll * k, (v.h() * k).max(20. * s));
+                let on = matches!(self.drag, Some(Drag::Scroll(..))) || (mx > v.r - 14. * s && v.has(mx, my));
+                g.round(R::new(v.r - 8. * s, t, v.r - 3. * s, t + h), 2.5 * s, rgba(0xffffff, if on { 0.5 } else { 0.22 }));
+            }
         }
+        let y = v.b + 8. * s;
+        g.fill(R::new(l.info.l, v.b, l.info.r, v.b + 1.), rgba(0xffffff, 0.08));
         let r = R::new(x0 + 40. * s, y, x1, y + 30. * s);
         if let Some((px, py, c)) = picked {
             let hex = (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32;
             g.round(R::new(x0, y, x0 + 30. * s, y + 30. * s), 4. * s, rgb(hex));
             let t = format!("#{hex:06X}   {} {} {}   at {px}, {py}", c[0], c[1], c[2]);
             g.text(&t, Font::Small, r, Align::Left, rgb(FG));
-            let r2 = R::new(x0, r.b + 2. * s, x1, r.b + 24. * s);
-            g.text("Alt+click copies the colour", Font::Small, r2, Align::Left, rgb(DIM));
         } else {
-            let r = R { l: x0, ..r };
-            g.text("Point at the image to read a colour", Font::Small, r, Align::Left, rgb(DIM));
+            let t = "Point at the image for its colour, Alt+click copies";
+            g.text(t, Font::Small, R { l: x0, ..r }, Align::Left, rgb(DIM));
         }
-        g.unclip();
+    }
+    fn draw_hist(&self, im: &Image, b: R) {
+        let (g, s) = (&self.gfx, self.ui);
+        g.round(b, 4. * s, rgb(0x0e0e10));
+        // ignore the end bins for scale, or clipped photos flatten everything else
+        let top = im.hist.iter().flat_map(|c| &c[2..254]).max().copied().unwrap_or(1).max(1) as f32;
+        let w = b.w() / 256.;
+        for (c, col) in im.hist.iter().zip([0xff5a5a, 0x4fd07a, 0x5a8cff]) {
+            for (i, n) in c.iter().enumerate() {
+                let h = (*n as f32 / top).min(1.).sqrt() * (b.h() - 4. * s);
+                let x = b.l + i as f32 * w;
+                g.fill(R::new(x, b.b - h, x + w, b.b), rgba(col, 0.42));
+            }
+        }
     }
     fn draw_crop(&self, l: &Layout) {
         let (Some(r), Some([_, _, pw, ph])) = (self.crop_screen(), self.crop_px()) else { return };
@@ -1434,7 +1618,7 @@ impl App {
                 g.text(c.keys(), Font::Text, R::new(x, y, x + 110. * s, y + 26. * s), Align::Left, rgb(0xb5a8ff));
                 g.text(c.label(), Font::Text, R::new(x + 114. * s, y, x + 300. * s, y + 26. * s), Align::Left, rgb(FG));
             }
-            let t = "Wheel zooms, drag pans, double-click switches between fit and 100%";
+            let t = "Wheel zooms, drag pans, double-click toggles full screen";
             g.text(t, Font::Small, R::new(b.l + 24. * s, b.b - 36. * s, b.r, b.b - 10. * s), Align::Left, rgb(DIM));
         }
     }
