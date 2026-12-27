@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $env:CI) { throw 'This changes the file associations of the current user. Run it on CI only.' }
 $Old = (Resolve-Path $Old).Path; $New = (Resolve-Path $New).Path
 $script:bad = 0
+trap { Write-Host "::error::line $($_.InvocationInfo.ScriptLineNumber): $_"; exit 1 }
 function Check($name, $ok, $got = '') {
     if ($ok) { Write-Host "ok    $name" } else { $script:bad++; Write-Host "::error::$name (got: $got)" }
 }
@@ -71,6 +72,7 @@ function Walk($msi) {
     Check 'installer reaches its last page' $false (($c | ForEach-Object Text) -join ' / ')
 }
 function Finish($c) {
+    if (-not $c) { throw 'the wizard did not get to its last page' }
     $b = $c | Where-Object { $_.Text -replace '&' -eq 'Finish' }
     [void][T]::PostMessage($b.H, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero)
     [void]$script:ui.WaitForExit(20000)
@@ -115,12 +117,23 @@ Check 'checkbox starts the default step' ($m -ne [IntPtr]::Zero)
 Get-Process AuraLens, SystemSettings -EA SilentlyContinue | Stop-Process -Force
 
 # --- updating while it is the default: says so, asks nothing
+# (only imitated: the real choice carries a signature, which the installer does not look at)
+function Set-Choice($path) {
+    $hkcu = [Microsoft.Win32.Registry]::CurrentUser
+    $rights = [Security.AccessControl.RegistryRights]'ReadPermissions, ChangePermissions'
+    $k = $hkcu.OpenSubKey($path, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights)
+    if ($k) {
+        # Windows denies the user writing to an existing choice
+        $acl = $k.GetAccessControl()
+        foreach ($r in @($acl.Access | Where-Object AccessControlType -eq 'Deny')) { [void]$acl.RemoveAccessRule($r) }
+        $k.SetAccessControl($acl); $k.Close()
+    }
+    $k = $hkcu.CreateSubKey($path); $k.SetValue('ProgId', 'AuraLens.Image'); $k.Close()
+}
 foreach ($e in 'jpg', 'png') {
     $k = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.$e"
-    foreach ($s in 'UserChoice', 'UserChoiceLatest\ProgId') {
-        try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree("$k\$s", $false) } catch { Write-Host "note: $_" }
-    }
-    $u = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$k\UserChoice"); $u.SetValue('ProgId', 'AuraLens.Image'); $u.Close()
+    Set-Choice "$k\UserChoice"
+    if (Test-Path "HKCU:\$k\UserChoiceLatest\ProgId") { Set-Choice "$k\UserChoiceLatest\ProgId" }
 }
 $c = Walk $New
 $t = ($c | ForEach-Object Text) -join ' / '
